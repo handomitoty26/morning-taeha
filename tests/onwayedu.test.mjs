@@ -41,7 +41,9 @@ function fakeFetch(script) {
 }
 const abortErr = () => Object.assign(new Error("aborted"), { name: "AbortError" });
 let clock = 1_000_000;
-const deps = (storage, fetchFn, extra = {}) => ({ storage, fetchFn, locks: null, now: () => clock, ...extra });
+// 잠금을 늘 내주는 가짜 Web Locks — 보내기는 Web Locks가 없으면 하지 않는다(nolock 시험은 따로)
+const grant = { request: async (name, opts, cb) => cb({ name }) };
+const deps = (storage, fetchFn, extra = {}) => ({ storage, fetchFn, locks: grant, now: () => clock, ...extra });
 const logOf = (st, date = DATE) => JSON.parse(st.getItem(OE.logKey(APP, date)) || "{}");
 const item = (id, type = "A", decided = "new") => ({ id, type, decided, time: type === "A" ? "06:45" : "07:00" });
 const isAct = (c) => c.url.endsWith("/request_act.php");
@@ -157,15 +159,16 @@ test("보낸 기록 — 없으면 빈 기록, 깨졌거나 모양이 하나라�
 test("rowStatus·mayStart — 보냄·보내는 중·확인 필요·다른 유형, 오래된 보내는 중은 확인 필요", () => {
   const now = 10_000_000;
   let log = {};
-  assert.deepEqual(OE.rowStatus(log, "1101", "A", now), { kind: "new", checked: true, selectable: true });
+  assert.deepEqual(OE.rowStatus(log, "1101", "A", now), { kind: "new", checked: true, selectable: true, otherType: "B", otherState: null, sameState: null });
   log = OE.setEntry(log, "1101", "A", "ok", "", now);
   assert.equal(OE.rowStatus(log, "1101", "A", now).kind, "sent");
   assert.equal(OE.mayStart(log, "1101", "A", "new", now), false);
   const other = OE.rowStatus(log, "1101", "B", now);
   assert.equal(other.kind, "other");
   assert.equal(other.checked, false);
+  assert.equal(other.selectable, false, "다른 유형이 들어갔으면 고를 수 없음(지각·불참 둘 다 들어가지 않게)");
   assert.equal(OE.mayStart(log, "1101", "B", "new", now), false, "다른 유형을 보냈는데 확인 창에서 못 본 경우");
-  assert.equal(OE.mayStart(log, "1101", "B", "other", now), true, "경고를 보고 사용자가 고른 경우");
+  assert.equal(OE.mayStart(log, "1101", "B", "other", now), false, "다른 유형이 들어갔으면 고른 것으로 와도 보내지 않음");
   log = OE.setEntry(log, "1102", "B", "sending", "", now - 1000);
   assert.equal(OE.rowStatus(log, "1102", "B", now).kind, "sending");
   assert.equal(OE.mayStart(log, "1102", "B", "unknown", now), false);
@@ -181,6 +184,114 @@ test("rowStatus·mayStart — 보냄·보내는 중·확인 필요·다른 유�
   assert.equal(OE.rowStatus(log, "1105", "A", now).kind, "sent");
   log = OE.setEntry(log, "1106", "A", "sending", "", now);
   assert.equal(OE.rowStatus(log, "1106", "B", now).selectable, false, "다른 유형을 지금 보내는 중이면 고를 수 없음");
+});
+
+test("rowStatus·mayStart — 다른 유형이 들어갔거나 확인 필요·보내는 중이면 같은 유형의 확인 필요보다 먼저 막는다", () => {
+  const now = 10_000_000;
+  for (const othState of ["ok", "ok_manual", "unknown", "sending"]) {
+    let log = OE.setEntry({}, "1101", "B", "unknown", "시간 초과", now);
+    log = OE.setEntry(log, "1101", "A", othState, "", now);
+    const st = OE.rowStatus(log, "1101", "B", now);
+    assert.equal(st.kind, "other", othState);
+    assert.equal(st.selectable, false, othState);
+    assert.equal(st.otherType, "A");
+    assert.equal(OE.mayStart(log, "1101", "B", "unknown", now), false, othState);
+    // 다른 유형만 그런 경우도 같음
+    const only = OE.setEntry({}, "1102", "A", othState, "", now);
+    assert.equal(OE.rowStatus(only, "1102", "B", now).selectable, false, `${othState} 단독`);
+    assert.equal(OE.mayStart(only, "1102", "B", "new", now), false, `${othState} 단독`);
+  }
+  // 다른 유형이 거절(fail)이면 막지 않는다 — 들어가지 않았으므로
+  const failed = OE.setEntry({}, "1103", "A", "fail", "거절", now);
+  assert.equal(OE.rowStatus(failed, "1103", "B", now).kind, "new");
+  assert.equal(OE.mayStart(failed, "1103", "B", "new", now), true);
+  // 오래된 보내는 중(앱이 꺼짐)도 다른 유형 쪽에서는 막는다(확인 필요)
+  const stale = OE.setEntry({}, "1104", "A", "sending", "", now - 120_000);
+  assert.equal(OE.rowStatus(stale, "1104", "B", now).selectable, false);
+  // 같은 유형을 이미 보냈어도(ok) 다른 유형이 들어갔거나 확인 필요면 "other"가 먼저 — 경고가 가려지지 않게(감사실장 P2)
+  for (const othState of ["ok", "unknown"]) {
+    let both = OE.setEntry({}, "1105", "B", "ok", "", now);
+    both = OE.setEntry(both, "1105", "A", othState, "", now);
+    const st = OE.rowStatus(both, "1105", "B", now);
+    assert.equal(st.kind, "other", othState);
+    assert.equal(st.sameState, "ok", othState);
+    assert.equal(st.otherState, othState);
+  }
+});
+
+test("mayStart — 확인 창에서 본 반대 유형 상태(decidedOther)가 지금과 다르면 건너뛴다", () => {
+  const now = 10_000_000;
+  // 확인 창에서 반대 유형이 거절(fail)이었는데 지금은 없음(다른 창이 기록을 지움) — 다름
+  assert.equal(OE.mayStart({}, "1101", "B", "new", now, "fail"), false);
+  // 확인 창에서 없음이었는데 지금은 거절 — 다름
+  const failed = OE.setEntry({}, "1101", "A", "fail", "거절", now);
+  assert.equal(OE.mayStart(failed, "1101", "B", "new", now, null), false);
+  // 같으면 보냄, decidedOther를 안 주면(옛 호출) 비교하지 않음
+  assert.equal(OE.mayStart(failed, "1101", "B", "new", now, "fail"), true);
+  assert.equal(OE.mayStart({}, "1101", "B", "new", now, null), true);
+  assert.equal(OE.mayStart(failed, "1101", "B", "new", now), true);
+});
+
+test("lateFixCheck — 바꾸기는 불참(B), 되돌리기는 지각(A)이 들어갔거나 확인 필요·보내는 중 흔적이면 경고, 없음·거절이면 경고 없음", () => {
+  assert.deepEqual(OE.lateFixCheck({}, "1101", "fix"), { type: "B", warn: null });
+  assert.deepEqual(OE.lateFixCheck(null, "1101", "undo"), { type: "A", warn: null });
+  for (const s of ["ok", "ok_manual", "unknown", "sending"]) {
+    const fixW = OE.lateFixCheck(OE.setEntry({}, "1101", "B", s, "", 1), "1101", "fix");
+    assert.equal(fixW.type, "B");
+    assert.ok(fixW.warn && fixW.warn.includes("불참으로") && fixW.warn.includes("지각을 보내지 않습니다"), s);
+    const undoW = OE.lateFixCheck(OE.setEntry({}, "1101", "A", s, "", 1), "1101", "undo");
+    assert.ok(undoW.warn && undoW.warn.includes("지각으로") && undoW.warn.includes("불참을 보내지 않습니다"), s);
+  }
+  assert.equal(OE.lateFixCheck(OE.setEntry({}, "1101", "B", "fail", "거절", 1), "1101", "fix").warn, null);
+  assert.equal(OE.lateFixCheck(OE.setEntry({}, "1101", "A", "ok", "", 1), "1101", "fix").warn, null, "바꾸기는 지각 쪽을 보지 않음");
+  assert.equal(OE.lateFixCheck(OE.setEntry({}, "1101", "B", "ok", "", 1), "1101", "undo").warn, null, "되돌리기는 불참 쪽을 보지 않음");
+  assert.equal(OE.lateFixCheck({ "1102": { B: { state: "ok", reason: "", at: 1 } } }, "1101", "fix").warn, null, "다른 학생 기록은 보지 않음");
+});
+
+test("buildTargets — 실험용 학번(1166·1177·1199)은 명단에 있어도 늘 제외", () => {
+  const roster = { ...ROSTER, "1166": { name: "실험", room: "301" }, "1177": { name: "실험2", room: "302" } };
+  const t = OE.buildTargets(base({ studentsInfo: roster, attendanceLog: { "1101": "정상", "1102": "정상", "1103": "정상", "1104": "정상", "1105": "정상", "1166": "점호지각" } }));
+  assert.ok(!t.late.includes("1166"));
+  assert.ok(!t.absentMissing.includes("1177"));
+  assert.deepEqual(t.excluded.filter((x) => x.why === "실험용 학번").map((x) => x.id).sort(), ["1166", "1177"]);
+});
+
+test("buildTargets — 실험용 학번은 대상·점호완료·미입력 숫자에 넣지 않고, 미입력 불참이 막혀도 제외 이유를 보인다", () => {
+  const roster = { ...ROSTER, "1166": { name: "실험", room: "301" }, "1177": { name: "실험2", room: "302" } };
+  const log = { "1101": "정상", "1102": "정상", "1103": "정상", "1166": "정상" };
+  const t = OE.buildTargets(base({ studentsInfo: roster, attendanceLog: log }));
+  assert.equal(t.target, 7, "1166·1177은 대상이 아님");
+  assert.equal(t.done, 3, "1166 정상은 점호완료가 아님");
+  assert.equal(t.missingCount, 4, "1177은 미입력 숫자가 아님");
+  assert.equal(t.missingBlocked, "too-few-done");
+  assert.ok(t.excluded.some((x) => x.id === "1177" && x.why === "실험용 학번"), "막혀도 실험용 학번 제외는 보임");
+  // 경계 — 실제 학생 정상 4명(4×2 ≥ 7)이면 넘고, 그때도 1177은 미입력 불참에 없다
+  const four = OE.buildTargets(base({ studentsInfo: roster, attendanceLog: { ...log, "1104": "정상" } }));
+  assert.equal(four.done, 4);
+  assert.equal(four.missingBlocked, null);
+  assert.ok(!four.absentMissing.includes("1177"));
+});
+
+test("buildTargets — 기록 값이 세 상태(정상·점호지각·점호불참)가 아니면 미입력으로 본다", () => {
+  const t = OE.buildTargets(base({ attendanceLog: { "1101": "정상", "1102": "정상", "1103": "정상", "1104": "정상", "1105": "엉터리", "1107": "" } }));
+  assert.equal(t.done, 4);
+  assert.deepEqual(t.absentMissing, ["1105", "1107"]);
+  assert.equal(t.missingCount, 3, "1105·1107과 학번 규칙 밖 1801");
+  const proto = OE.buildTargets(base({ attendanceLog: Object.assign(Object.create({ "1105": "정상" }), { "1101": "정상" }) }));
+  assert.ok(proto.absentMissing.length === 0 || proto.missingBlocked, "물려받은 값은 기록이 아님");
+  assert.equal(proto.done, 1);
+});
+
+test("buildTargets — 미입력에서 지각(변경)한 학생은 점호완료 절반 안전장치 숫자에 넣지 않는다(늦게 입력에서 바꾼 학생은 넣음)", () => {
+  // 대상 7명: 정상 3 + 미입력에서 바꾼 지각 1 → 입력 증거 3명(절반 미만)
+  const log = { "1101": "정상", "1102": "정상", "1103": "정상", "1104": "점호지각" };
+  const fromMissing = OE.buildTargets(base({ attendanceLog: log, lateFixes: { "1104": "미입력" } }));
+  assert.equal(fromMissing.done, 3);
+  assert.equal(fromMissing.missingBlocked, "too-few-done");
+  assert.deepEqual(fromMissing.late, ["1104"], "지각(변경)한 학생은 지각으로 보낼 명단에 있음");
+  const fromEntered = OE.buildTargets(base({ attendanceLog: log, lateFixes: { "1104": "점호불참" } }));
+  assert.equal(fromEntered.done, 4);
+  assert.equal(fromEntered.missingBlocked, null);
 });
 
 test("pruneKeys — 이 앱·날짜 형식·오늘과 세션 날짜 제외·보관 일수 지난 것만", () => {
@@ -360,6 +471,81 @@ test("runTestSend — 실험용 학번만, 꺼져 있거나 실제 명단에 있
   assert.equal([...st.m.keys()].filter((k) => k.startsWith("onway_log_")).length, 0);
 });
 
+test("runTestSend — 토큰을 기다린 사이 연동이 꺼졌거나 최신 명단에 그 학번이 생겼거나 점호 앱이 멈추면 보내지 않는다", async () => {
+  // 연동 꺼짐
+  let st = fakeStorage(cfgOn());
+  let f = fakeFetch([() => { st.setItem(OE.cfgKey(APP), JSON.stringify({ enabled: false, code: CODE, teacher: "김사감" })); return TOKEN_OK; }]);
+  let r = await OE.runTestSend({ appId: APP, id: "1166", type: "A", date: DATE, time: "21:30", place: "p", studentsInfo: {} }, deps(st, f.fn));
+  assert.equal(r.state, "notsent");
+  assert.equal(f.calls.filter(isAct).length, 0);
+  // 다른 창이 1166이 있는 실제 명단을 불러옴(session으로 최신 명단을 읽음)
+  let info = {};
+  f = fakeFetch([() => { info = { "1166": { name: "실제" } }; return TOKEN_OK; }]);
+  r = await OE.runTestSend({ appId: APP, id: "1166", type: "A", date: DATE, time: "21:30", place: "p", session: () => ({ studentsInfo: info }) }, deps(fakeStorage(cfgOn()), f.fn));
+  assert.equal(r.state, "notsent");
+  assert.equal(f.calls.filter(isAct).length, 0);
+  // session이 던지면 보내지 않음(닫힌 쪽으로)
+  f = fakeFetch([]);
+  r = await OE.runTestSend({ appId: APP, id: "1166", type: "A", date: DATE, time: "21:30", place: "p", session: () => { throw new Error("x"); } }, deps(fakeStorage(cfgOn()), f.fn));
+  assert.equal(r.state, "notsent");
+  assert.equal(f.calls.length, 0);
+  // 점호 앱이 보내기를 멈춤(canSend false)
+  let can = true;
+  f = fakeFetch([() => { can = false; return TOKEN_OK; }]);
+  r = await OE.runTestSend({ appId: APP, id: "1166", type: "A", date: DATE, time: "21:30", place: "p", studentsInfo: {}, canSend: () => can }, deps(fakeStorage(cfgOn()), f.fn));
+  assert.equal(r.state, "notsent");
+  assert.ok(r.reason.includes("점호 앱이 보내기를 멈췄습니다"));
+  assert.equal(f.calls.filter(isAct).length, 0);
+});
+
+test("runSend — 점호 앱이 보내기를 멈추면(canSend가 true가 아님·오류) 시작하지 않거나 다음 학생부터 멈춘다", async () => {
+  // 시작 전
+  let f = fakeFetch([]);
+  let out = await OE.runSend({ appId: APP, date: DATE, place: "p", items: [item("1101")], canSend: () => false }, deps(fakeStorage(cfgOn()), f.fn));
+  assert.equal(f.calls.length, 0);
+  assert.ok(out.stopped.includes("점호 앱이 보내기를 멈췄습니다"));
+  f = fakeFetch([]);
+  out = await OE.runSend({ appId: APP, date: DATE, place: "p", items: [item("1101")], canSend: () => { throw new Error("x"); } }, deps(fakeStorage(cfgOn()), f.fn));
+  assert.equal(f.calls.length, 0);
+  f = fakeFetch([]);
+  out = await OE.runSend({ appId: APP, date: DATE, place: "p", items: [item("1101")], canSend: () => "yes" }, deps(fakeStorage(cfgOn()), f.fn));
+  assert.equal(f.calls.length, 0, "true만 허락");
+  // 보내는 도중 — 다음 학생부터
+  let can = true;
+  f = fakeFetch([TOKEN_OK, () => { can = false; return res(200, { result: "ok" }); }]);
+  out = await OE.runSend({ appId: APP, date: DATE, place: "p", items: [item("1101"), item("1102")], canSend: () => can }, deps(fakeStorage(cfgOn()), f.fn));
+  assert.deepEqual(out.results.map((r) => r.state), ["ok", "notsent"]);
+});
+
+test("runSend — verify(최신 점호 기록을 들이는 동안)에 연동이 꺼지거나 점호 앱이 멈추면 그 학생을 보내지 않는다", async () => {
+  const st = fakeStorage(cfgOn());
+  let can = true;
+  const f = fakeFetch([TOKEN_OK]);
+  const verify = () => { can = false; return true; };
+  const out = await OE.runSend({ appId: APP, date: DATE, place: "p", items: [item("1101")], verify, canSend: () => can }, deps(st, f.fn));
+  assert.deepEqual(out.results.map((r) => r.state), ["notsent"]);
+  assert.equal(f.calls.filter(isAct).length, 0);
+  assert.equal(logOf(st)["1101"], undefined, "보내는 중 기록도 없음");
+  // 연동 꺼짐도 같음
+  const st2 = fakeStorage(cfgOn());
+  const f2 = fakeFetch([TOKEN_OK]);
+  const verify2 = () => { st2.setItem(OE.cfgKey(APP), JSON.stringify({ enabled: false, code: CODE, teacher: "김사감" })); return true; };
+  const out2 = await OE.runSend({ appId: APP, date: DATE, place: "p", items: [item("1101")], verify: verify2 }, deps(st2, f2.fn));
+  assert.deepEqual(out2.results.map((r) => r.state), ["notsent"]);
+  assert.ok(out2.stopped.includes("꺼져"));
+});
+
+test("runSend — 확인 창 뒤 반대 유형 기록이 바뀌었으면(decidedOther) 그 학생은 건너뛴다", async () => {
+  const st = fakeStorage(cfgOn());
+  st.setItem(OE.logKey(APP, DATE), JSON.stringify(OE.setEntry({}, "1101", "A", "fail", "거절", clock)));
+  const f = fakeFetch([TOKEN_OK, res(200, { result: "ok" })]);
+  // 1101 B: 확인 창에선 반대(A) 없음으로 봤는데 지금 거절 기록 / 1102 B: 본 대로(없음)
+  const items = [{ ...item("1101", "B"), decidedOther: null }, { ...item("1102", "B"), decidedOther: null }];
+  const out = await OE.runSend({ appId: APP, date: DATE, place: "p", items }, deps(st, f.fn));
+  assert.deepEqual(out.results.map((r) => r.state), ["skipped", "ok"]);
+  assert.deepEqual(f.calls.filter(isAct).map((c) => c.params.student_info), ["1102"]);
+});
+
 test("markManualOk — 확인 필요 학생을 '들어갔음'으로 바꾸면 다시 보낼 대상이 아니다, 보내는 중에는 busy", async () => {
   const st = fakeStorage(cfgOn());
   st.setItem(OE.logKey(APP, DATE), JSON.stringify(OE.setEntry({}, "1101", "A", "unknown", "시간 초과", clock)));
@@ -423,6 +609,188 @@ test("runSend — 확인 창 뒤 날짜가 바뀌었거나(자정) 설정이 바
   const r = await OE.runTestSend({ appId: APP, id: "1166", type: "A", date: DATE, time: "21:30", place: "p", studentsInfo: {}, today: () => DATE, expect: { code: CODE, teacher: "다른사감" } }, deps(fakeStorage(cfgOn()), f.fn));
   assert.equal(r.state, "notsent");
   assert.equal(f.calls.length, 0);
+});
+
+test("runSend — 학생마다 보내기 직전 verify(최신 점호 기록)가 아니라고 하면(또는 오류) 그 학생은 보내지 않고 건너뛴다", async () => {
+  const st = fakeStorage(cfgOn());
+  const f = fakeFetch([TOKEN_OK, res(200, { result: "ok" })]);
+  const seen = [];
+  const verify = (it) => { seen.push(`${it.id}:${it.type}`); if (it.id === "1102") return false; if (it.id === "1103") throw new Error("x"); return true; };
+  const out = await OE.runSend({ appId: APP, date: DATE, place: "p", items: [item("1101", "A"), item("1102", "B"), item("1103", "B")], verify }, deps(st, f.fn));
+  assert.deepEqual(out.results.map((r) => r.state), ["ok", "skipped", "skipped"]);
+  assert.ok(out.results[1].reason.includes("점호 기록이 바뀜"));
+  assert.deepEqual(f.calls.filter(isAct).map((c) => c.params.student_info), ["1101"]);
+  assert.equal(logOf(st)["1102"], undefined, "건너뛴 학생은 보내는 중 기록도 없음");
+  assert.deepEqual(seen, ["1101:A", "1102:B", "1103:B"]);
+});
+
+test("runSend — 토큰을 새로 받아 다시 보내기 전에 점호 기록이 바뀌었거나 연동이 꺼졌으면 다시 보내지 않고 멈춘다", async () => {
+  // 점호 기록이 바뀜
+  let st = fakeStorage(cfgOn());
+  let ok = true;
+  let f = fakeFetch([TOKEN_OK, () => { ok = false; return res(401, { result: "error", message: "토큰 만료" }); }]);
+  let out = await OE.runSend({ appId: APP, date: DATE, place: "p", items: [item("1101"), item("1102")], verify: () => ok }, deps(st, f.fn));
+  assert.deepEqual(out.results.map((r) => r.state), ["fail", "notsent"]);
+  assert.ok(out.stopped.includes("점호 기록이 바뀌어"));
+  assert.equal(f.calls.length, 2, "토큰을 다시 받지 않음");
+  assert.equal(logOf(st)["1101"].A.state, "fail", "보내는 중으로 남지 않음");
+  // 토큰을 다시 받는 사이 연동이 꺼짐
+  st = fakeStorage(cfgOn());
+  f = fakeFetch([TOKEN_OK, res(401, { result: "error", message: "토큰 만료" }), () => { st.setItem(OE.cfgKey(APP), JSON.stringify({ enabled: false, code: CODE, teacher: "김사감" })); return TOKEN_OK; }]);
+  out = await OE.runSend({ appId: APP, date: DATE, place: "p", items: [item("1101")] }, deps(st, f.fn));
+  assert.equal(f.calls.filter(isAct).length, 1, "꺼진 뒤 다시 보내지 않음");
+  assert.ok(out.stopped.includes("꺼져"));
+  assert.equal(logOf(st)["1101"].A.state, "fail");
+});
+
+test("runSend — 보내는 도중 연동을 끄면 다음 학생부터 멈춘다", async () => {
+  const st = fakeStorage(cfgOn());
+  const f = fakeFetch([TOKEN_OK, () => { st.setItem(OE.cfgKey(APP), JSON.stringify({ enabled: false, code: CODE, teacher: "김사감" })); return res(200, { result: "ok" }); }]);
+  const out = await OE.runSend({ appId: APP, date: DATE, place: "p", items: [item("1101"), item("1102")] }, deps(st, f.fn));
+  assert.deepEqual(out.results.map((r) => r.state), ["ok", "notsent"]);
+  assert.ok(out.stopped.includes("꺼져"));
+  assert.equal(f.calls.filter(isAct).length, 1);
+});
+
+test("Web Locks가 없는 브라우저 — 보내기·시험 보내기는 하지 않고(nolock), 들어갔음 확인은 한다", async () => {
+  const st = fakeStorage(cfgOn());
+  const f = fakeFetch([]);
+  const out = await OE.runSend({ appId: APP, date: DATE, place: "p", items: [item("1101")] }, deps(st, f.fn, { locks: null }));
+  assert.equal(out.nolock, true);
+  const r = await OE.runTestSend({ appId: APP, id: "1166", type: "A", date: DATE, time: "21:30", place: "p", studentsInfo: {} }, deps(st, f.fn, { locks: null }));
+  assert.equal(r.nolock, true);
+  assert.equal(f.calls.length, 0);
+  st.setItem(OE.logKey(APP, DATE), JSON.stringify(OE.setEntry({}, "1101", "A", "unknown", "시간 초과", clock)));
+  assert.equal(await OE.markManualOk(APP, DATE, "1101", "A", deps(st, null, { locks: null })), true);
+});
+
+test("runSend — 벌점 요청마다 직전에 창 주인 확인(ownerCheck)이 true여야 보낸다(아니거나 오류면 보내는 중 기록도 없이 멈춤)", async () => {
+  // 처음부터 주인이 아님 — 토큰만 받고 벌점은 하나도 보내지 않음
+  let st = fakeStorage(cfgOn());
+  let f = fakeFetch([TOKEN_OK]);
+  let out = await OE.runSend({ appId: APP, date: DATE, place: "p", items: [item("1101"), item("1102")], ownerCheck: async () => false }, deps(st, f.fn));
+  assert.equal(f.calls.filter(isAct).length, 0);
+  assert.deepEqual(out.results.map((r) => r.state), ["notsent", "notsent"]);
+  assert.ok(out.stopped.includes("다른 창이 점호를 넘겨받아"));
+  assert.equal(logOf(st)["1101"], undefined, "보내는 중 기록도 없음");
+  // 오류·true가 아닌 값도 멈춤
+  for (const bad of [async () => { throw new Error("x"); }, async () => "yes", () => true === false]) {
+    f = fakeFetch([TOKEN_OK]);
+    out = await OE.runSend({ appId: APP, date: DATE, place: "p", items: [item("1101")], ownerCheck: bad }, deps(fakeStorage(cfgOn()), f.fn));
+    assert.equal(f.calls.filter(isAct).length, 0);
+    assert.deepEqual(out.results.map((r) => r.state), ["notsent"]);
+  }
+  // 첫 학생을 보낸 뒤 다른 창이 넘겨받음 — 둘째부터 멈춤, 확인은 요청마다 한 번씩
+  let owner = true, asked = 0;
+  st = fakeStorage(cfgOn());
+  f = fakeFetch([TOKEN_OK, () => { owner = false; return res(200, { result: "ok" }); }]);
+  out = await OE.runSend({ appId: APP, date: DATE, place: "p", items: [item("1101"), item("1102"), item("1103")], ownerCheck: async () => { asked++; return owner; } }, deps(st, f.fn));
+  assert.deepEqual(out.results.map((r) => r.state), ["ok", "notsent", "notsent"]);
+  assert.equal(asked, 2);
+  assert.equal(logOf(st)["1102"], undefined);
+  // 창 주인을 묻는 사이(기다림) 연동이 꺼지면 보내지 않는다 — 물은 뒤에 연동·날짜·설정을 다시 본다
+  st = fakeStorage(cfgOn());
+  f = fakeFetch([TOKEN_OK]);
+  out = await OE.runSend({ appId: APP, date: DATE, place: "p", items: [item("1101")], ownerCheck: async () => { st.setItem(OE.cfgKey(APP), JSON.stringify({ enabled: false, code: CODE, teacher: "김사감" })); return true; } }, deps(st, f.fn));
+  assert.equal(f.calls.filter(isAct).length, 0);
+  assert.ok(out.stopped.includes("꺼져"));
+});
+
+test("runSend — 토큰을 새로 받아 다시 보내기 직전에도 창 주인을 묻고, 토큰을 받는 사이 점호 기록이 바뀌면 다시 보내지 않는다", async () => {
+  // 다시 보내기 직전 창 주인이 아님 — 거절 기록만 남기고 멈춤
+  let owner = true;
+  let st = fakeStorage(cfgOn());
+  let f = fakeFetch([TOKEN_OK, res(401, { result: "error", message: "토큰 만료" }), () => { owner = false; return TOKEN_OK; }]);
+  let out = await OE.runSend({ appId: APP, date: DATE, place: "p", items: [item("1101"), item("1102")], ownerCheck: async () => owner }, deps(st, f.fn));
+  assert.equal(f.calls.filter(isAct).length, 1);
+  assert.deepEqual(out.results.map((r) => r.state), ["fail", "notsent"]);
+  assert.ok(out.stopped.includes("다른 창이 점호를 넘겨받아"));
+  assert.equal(logOf(st)["1101"].A.state, "fail");
+  // 토큰을 받는 사이 점호 기록이 바뀜
+  let okRec = true;
+  st = fakeStorage(cfgOn());
+  f = fakeFetch([TOKEN_OK, res(401, { result: "error", message: "토큰 만료" }), () => { okRec = false; return TOKEN_OK; }]);
+  out = await OE.runSend({ appId: APP, date: DATE, place: "p", items: [item("1101")], verify: () => okRec }, deps(st, f.fn));
+  assert.equal(f.calls.filter(isAct).length, 1);
+  assert.ok(out.stopped.includes("점호 기록이 바뀌어"));
+});
+
+test("runTestSend — 토큰을 받은 뒤 창 주인 확인(ownerCheck)이 true가 아니면 보내지 않는다", async () => {
+  let f = fakeFetch([TOKEN_OK]);
+  let r = await OE.runTestSend({ appId: APP, id: "1166", type: "A", date: DATE, time: "21:30", place: "p", studentsInfo: {}, ownerCheck: async () => false }, deps(fakeStorage(cfgOn()), f.fn));
+  assert.equal(r.state, "notsent");
+  assert.ok(r.reason.includes("다른 창이 점호를 넘겨받아"));
+  assert.equal(f.calls.filter(isAct).length, 0);
+  f = fakeFetch([TOKEN_OK, res(200, { result: "ok" })]);
+  r = await OE.runTestSend({ appId: APP, id: "1166", type: "A", date: DATE, time: "21:30", place: "p", studentsInfo: {}, ownerCheck: async () => true }, deps(fakeStorage(cfgOn()), f.fn));
+  assert.equal(r.state, "ok");
+});
+
+test("runSend — 점호 기록 확인(verify)과 연동 확인은 창 주인 확인(기다림)이 끝난 뒤에 한다 — 기다리는 사이 바뀌면 보내지 않음(첫 요청·재시도 모두)", async () => {
+  // 첫 요청 — 창 주인을 묻는 사이 점호 기록이 바뀜(동기화로 정상이 됨 등)
+  let ok = true;
+  let st = fakeStorage(cfgOn());
+  let f = fakeFetch([TOKEN_OK]);
+  let out = await OE.runSend({ appId: APP, date: DATE, place: "p", items: [item("1101")], verify: () => ok, ownerCheck: async () => { ok = false; return true; } }, deps(st, f.fn));
+  assert.equal(f.calls.filter(isAct).length, 0);
+  assert.deepEqual(out.results.map((r) => r.state), ["skipped"]);
+  assert.equal(logOf(st)["1101"], undefined, "보내는 중 기록도 없음");
+  // 첫 요청 — 창 주인을 묻는 사이 점호 앱이 멈춤(canSend)
+  let can = true;
+  f = fakeFetch([TOKEN_OK]);
+  out = await OE.runSend({ appId: APP, date: DATE, place: "p", items: [item("1101")], canSend: () => can, ownerCheck: async () => { can = false; return true; } }, deps(fakeStorage(cfgOn()), f.fn));
+  assert.equal(f.calls.filter(isAct).length, 0);
+  // 점호 기록 확인이 점호 앱을 멈추게 해도(부수효과) 그 뒤 연동 확인이 막는다
+  can = true;
+  f = fakeFetch([TOKEN_OK]);
+  out = await OE.runSend({ appId: APP, date: DATE, place: "p", items: [item("1101")], canSend: () => can, verify: () => { can = false; return true; } }, deps(fakeStorage(cfgOn()), f.fn));
+  assert.equal(f.calls.filter(isAct).length, 0);
+  // 재시도 — 새 토큰을 받은 뒤 창 주인을 묻는 사이 점호 기록이 바뀜: 첫 거절만 남기고 멈춤
+  ok = true;
+  let asked = 0;
+  st = fakeStorage(cfgOn());
+  f = fakeFetch([TOKEN_OK, res(401, { result: "error", message: "토큰 만료" }), TOKEN_OK]);
+  out = await OE.runSend({ appId: APP, date: DATE, place: "p", items: [item("1101")], verify: () => ok, ownerCheck: async () => { asked++; if (asked === 2) ok = false; return true; } }, deps(st, f.fn));
+  assert.equal(f.calls.filter(isAct).length, 1, "다시 보내지 않음");
+  assert.equal(asked, 2);
+  assert.ok(out.stopped.includes("점호 기록이 바뀌어"));
+  assert.equal(logOf(st)["1101"].A.state, "fail");
+});
+
+test("runTestSend — 실험용 학번 자격은 창 주인 확인 뒤 부수효과 없는 조회(peek)로 본다(null이면 보내지 않음, peek이 있으면 session은 부르지 않음)", async () => {
+  let phase = 0, sessionCalls = 0;
+  const session = () => { sessionCalls++; return { studentsInfo: {} }; };
+  let f = fakeFetch([TOKEN_OK]);
+  let r = await OE.runTestSend({ appId: APP, id: "1166", type: "A", date: DATE, time: "21:30", place: "p", studentsInfo: {}, session,
+    peek: () => ({ studentsInfo: phase ? { "1166": { name: "가짜", room: "101" } } : {} }), ownerCheck: async () => { phase = 1; return true; } }, deps(fakeStorage(cfgOn()), f.fn));
+  assert.equal(r.state, "notsent");
+  assert.ok(r.reason.includes("실험용 학번"));
+  assert.equal(f.calls.filter(isAct).length, 0);
+  assert.equal(sessionCalls, 0);
+  // 다른 창 저장이 아직 안 들어옴(peek null)
+  f = fakeFetch([TOKEN_OK]);
+  r = await OE.runTestSend({ appId: APP, id: "1166", type: "A", date: DATE, time: "21:30", place: "p", studentsInfo: {}, session, peek: () => null }, deps(fakeStorage(cfgOn()), f.fn));
+  assert.equal(r.state, "notsent");
+  assert.equal(f.calls.length, 0, "토큰도 받지 않음");
+  // 명단 확인이 점호 앱을 멈추게 해도 그 뒤 연동 확인이 막는다
+  let can = true;
+  f = fakeFetch([TOKEN_OK]);
+  r = await OE.runTestSend({ appId: APP, id: "1166", type: "A", date: DATE, time: "21:30", place: "p", studentsInfo: {}, canSend: () => can,
+    peek: () => { if (f.calls.length) can = false; return { studentsInfo: {} }; } }, deps(fakeStorage(cfgOn()), f.fn));
+  assert.equal(r.state, "notsent");
+  assert.equal(f.calls.filter(isAct).length, 0);
+});
+
+test("buildTargets — 정상으로 기록된 실험용 학번도 제외 이유에 보인다(사전 부재면 안 보임)", () => {
+  const roster = { ...ROSTER, "1166": { name: "실험", room: "301" }, "1199": { name: "실험3", room: "303" } };
+  const t = OE.buildTargets(base({ studentsInfo: roster, absentList: ["1106", "1199"], attendanceLog: { "1166": "정상" } }));
+  assert.ok(t.excluded.some((x) => x.id === "1166" && x.why === "실험용 학번"));
+  assert.ok(!t.excluded.some((x) => x.id === "1199"), "사전 부재 실험용 학번은 다른 사전 부재처럼 안 보임");
+  assert.equal(t.excluded.filter((x) => x.id === "1166").length, 1, "한 번만");
+  // 지각으로 기록돼도 한 번만
+  const t2 = OE.buildTargets(base({ studentsInfo: roster, attendanceLog: { "1166": "점호지각" } }));
+  assert.equal(t2.excluded.filter((x) => x.id === "1166").length, 1);
+  assert.ok(!t2.late.includes("1166"));
 });
 
 test("parseCfg — 코드가 4자 미만이면 켜져 있다고 적혀 있어도 꺼짐(가리기 기준과 같게)", () => {
